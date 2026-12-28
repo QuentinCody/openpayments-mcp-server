@@ -241,3 +241,36 @@ describe("__query_batch handler", () => {
 		expect(result.results[0]).not.toHaveProperty("rows");
 	});
 });
+
+describe("direct-query security hardening", () => {
+	it("extracts bracket-quoted, backtick-quoted, and comma-joined tables so DENIED_TABLES cannot be bypassed", () => {
+		expect(extractTableNames("SELECT * FROM [sqlite_master]")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT * FROM `sqlite_master`")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT * FROM main.[sqlite_master]")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT * FROM users, sqlite_master")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT * FROM json_each(coalesce('[]', '[]')), sqlite_master")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT '/* not a comment */' FROM \"sqlite_master\"")).toContain("sqlite_master");
+		expect(extractTableNames("SELECT/*c*/1 FROM `sqlite_master`")).toContain("sqlite_master");
+		expect(validateTableAccess(extractTableNames("SELECT * FROM users, [sqlite_master]")).valid).toBe(false);
+	});
+
+	it("blocks load_extension in isStrictReadOnly", () => {
+		expect(isStrictReadOnly("SELECT load_extension('evil')").valid).toBe(false);
+	});
+
+	it("redacts sensitive columns case-insensitively", () => {
+		expect(
+			redactRow({
+				id: 1,
+				SESSION_TOKEN: "secret-tok",
+				Credential_Hash: "secret-hash",
+				IDENTITY_EMAIL: "user@example.com",
+			}),
+		).toEqual({
+			id: 1,
+			SESSION_TOKEN: "[REDACTED]",
+			Credential_Hash: "[REDACTED]",
+			IDENTITY_EMAIL: "[REDACTED]",
+		});
+	});
+});

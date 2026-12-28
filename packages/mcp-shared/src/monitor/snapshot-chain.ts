@@ -174,13 +174,13 @@ export async function verifyChainRows(
 }
 
 /**
- * Serialize appends within the isolate. A Durable Object is single-homed, so
- * chaining this promise closes the read-tail → await sha256 → insert interleave
- * window that would otherwise fork two appends off the same prev_hash. The
- * (subscription_id, seq) PK is a second-line guard: a forked append collides on
- * seq and throws rather than silently corrupting the chain.
+ * Serialize appends per scope key (defaulting to `input.subscriptionId`).
+ * A Durable Object is single-homed, so chaining per-scope promises closes the
+ * read-tail → await sha256 → insert interleave window without unrelated
+ * Durable Objects in the same isolate head-of-line blocking each other. The
+ * (subscription_id, seq) PK is a second-line guard against forked appends.
  */
-let appendLock: Promise<unknown> = Promise.resolve();
+const appendLocks = new Map<string, Promise<void>>();
 
 /**
  * Append one snapshot to `monitor_snapshot` and return its seq + head hash.
@@ -189,12 +189,20 @@ let appendLock: Promise<unknown> = Promise.resolve();
 export async function appendSnapshot(
 	sql: SqlRunner,
 	input: SnapshotInput,
+	scopeKey: string = input.subscriptionId,
 ): Promise<{ seq: number; entry_hash: string; content_hash: string }> {
-	const run = appendLock.then(() => doAppend(sql, input));
-	appendLock = run.then(
+	const prev = appendLocks.get(scopeKey) ?? Promise.resolve();
+	const run = prev.then(() => doAppend(sql, input));
+	const settled = run.then(
 		() => undefined,
 		() => undefined,
 	);
+	appendLocks.set(scopeKey, settled);
+	void settled.finally(() => {
+		if (appendLocks.get(scopeKey) === settled) {
+			appendLocks.delete(scopeKey);
+		}
+	});
 	return run;
 }
 

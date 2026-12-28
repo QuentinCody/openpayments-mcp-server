@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { computeColumnProfiles } from "./column-profiles";
 import type { InferredSchema } from "./schema-inference";
@@ -207,5 +208,56 @@ describe("profile values are clamped so a schema can never carry documents", () 
 		);
 		expect(profile.columns.status.min).toBe("a");
 		expect(profile.columns.status.max).toBe("z");
+	});
+
+	it("profiles a 0-scalar-column parent table alongside hyphenated and quoted child tables without crashing", () => {
+		const db = new DatabaseSync(":memory:");
+		try {
+			db.prepare('CREATE TABLE "cell_lines" (_rowid INTEGER PRIMARY KEY AUTOINCREMENT)').run();
+			db.prepare('INSERT INTO "cell_lines" DEFAULT VALUES').run();
+			db.prepare(
+				'CREATE TABLE "cell_lines_xref-list" (_rowid INTEGER PRIMARY KEY AUTOINCREMENT, "parent_id" INTEGER, "database" TEXT)',
+			).run();
+			db.prepare(
+				'INSERT INTO "cell_lines_xref-list" ("parent_id", "database") VALUES (1, \'CLO\'), (1, \'DepMap\')',
+			).run();
+			db.prepare(
+				'CREATE TABLE "pub""refs" (_rowid INTEGER PRIMARY KEY AUTOINCREMENT, "col""a" TEXT)',
+			).run();
+			db.prepare('INSERT INTO "pub""refs" ("col""a") VALUES (\'ok\')').run();
+
+			const sql = {
+				exec: (query: string) => {
+					const rows = db.prepare(query).all() as Record<string, unknown>[];
+					return { toArray: () => rows, one: () => rows[0] };
+				},
+			};
+			const schema: InferredSchema = {
+				tables: [
+					{ name: "cell_lines", columns: [], indexes: [] },
+					{
+						name: "cell_lines_xref-list",
+						columns: [
+							{ name: "parent_id", type: "INTEGER" },
+							{ name: "database", type: "TEXT" },
+						],
+						indexes: ["parent_id"],
+					},
+					{
+						name: 'pub"refs',
+						columns: [{ name: 'col"a', type: "TEXT" }],
+						indexes: [],
+					},
+				],
+			};
+			const profiles = computeColumnProfiles(schema, sql);
+			expect(profiles[0]).toEqual({ table: "cell_lines", row_count: 1, columns: {} });
+			expect(profiles[1].row_count).toBe(2);
+			expect(profiles[1].columns.database.distinct_count).toBe(2);
+			expect(profiles[2].row_count).toBe(1);
+			expect(profiles[2].columns['col"a'].sample_values).toEqual(["ok"]);
+		} finally {
+			db.close();
+		}
 	});
 });

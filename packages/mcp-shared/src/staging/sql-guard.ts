@@ -103,6 +103,11 @@ export function assertReadOnlySql(sql: string): string {
 				`Split into batches of <450 and combine in code, or use WHERE ... IN (...) / a JOIN instead.`,
 		);
 	}
+	if (/\bLOAD_EXTENSION\b/.test(upperCode)) {
+		throw new Error(
+			"SQL command 'LOAD_EXTENSION' is not allowed. Only SELECT queries are permitted.",
+		);
+	}
 	for (const keyword of DANGEROUS_KEYWORDS) {
 		// Word-boundary regex avoids false positives on column names like
 		// "created_at" matching CREATE or "updated_at" matching UPDATE. The

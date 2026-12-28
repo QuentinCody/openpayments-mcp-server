@@ -1,6 +1,8 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { hasNestedEntities, stageData } from "./staging-engine";
 import type { SqlExec } from "./types";
+import { storeWithVirtualColumns } from "./virtual-columns";
 
 // isEntity (standard mode): has id/_id, or >=2 fields with a name/title/
 // description/type marker. Fixtures below carry an id to be unambiguous.
@@ -160,5 +162,61 @@ describe("stageData — Tier-1 metadata parity (#8)", () => {
 			noopSql,
 		);
 		expect(result.valueDictionaries).toBeUndefined();
+	});
+
+	it("stages nested-only 0-scalar-column parent rows cleanly across Tier 1, Tier 2 fallback, and virtual columns on real SQLite", () => {
+		const db = new DatabaseSync(":memory:");
+		const realSql: SqlExec = {
+			exec(query: string, ...bindings: unknown[]) {
+				const stmt = db.prepare(query);
+				if (/^\s*(select|with|pragma)/i.test(query)) {
+					const rows = stmt.all(...(bindings as never[])) as Array<
+						Record<string, unknown>
+					>;
+					return { toArray: () => rows, one: () => rows[0] };
+				}
+				stmt.run(...(bindings as never[]));
+				return { toArray: () => [], one: () => undefined };
+			},
+		};
+		try {
+			const payload = {
+				Cellosaurus: {
+					"cell-line-list": [
+						{
+							"xref-list": Array.from({ length: 50 }, (_, i) => ({
+								database: "CLO",
+								accession: `CLO_${i}`,
+							})),
+						},
+					],
+				},
+			};
+			const res = stageData(payload, realSql);
+			expect(res.success).toBe(true);
+			expect(res.tier).toBe(1);
+			expect(res.failedRows).toBe(0);
+			expect(res.tableRowCounts).toEqual({
+				cell_line_list: 1,
+				"cell_line_list_xref-list": 50,
+			});
+
+			// Tier 2 forced on an empty object must not emit `CREATE TABLE ... ()`.
+			const tier2Empty = stageData({}, realSql, undefined, { tier: 2 });
+			expect(tier2Empty.success).toBe(true);
+			expect(tier2Empty.tablesCreated).toEqual(["root_object"]);
+
+			// Virtual columns handles nested-only rows cleanly via _raw_json.
+			const vc = storeWithVirtualColumns(
+				[{ "xref-list": [{ database: "CLO", accession: "CLO_1" }] }],
+				"vc_cell_lines",
+				realSql,
+			);
+			expect(vc.errors).toEqual([]);
+			expect(vc.rowCount).toBe(1);
+			expect(vc.columnCount).toBe(0);
+		} finally {
+			db.close();
+		}
 	});
 });

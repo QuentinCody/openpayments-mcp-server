@@ -20,7 +20,7 @@ describe("getRequestScope", () => {
 	});
 
 	it("returns undefined for null-ish source", () => {
-		expect(getRequestScope(undefined)).toBeUndefined();
+		expect(getRequestScope(null as unknown as MaybeExtra)).toBeUndefined();
 	});
 
 	it("returns the string as-is when source is a non-empty string", () => {

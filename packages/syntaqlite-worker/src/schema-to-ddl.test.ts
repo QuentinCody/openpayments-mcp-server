@@ -161,9 +161,38 @@ describe("pragmaResultsToDdl", () => {
 				],
 			},
 		]);
-		expect(ddl).toContain('"id" INTEGER PRIMARY KEY');
-		expect(ddl).toContain('"title" TEXT');
-		expect(ddl).toContain('"status" TEXT');
+		expect(ddl).toBe(
+			'CREATE TABLE IF NOT EXISTS "studies" ("id" INTEGER PRIMARY KEY, "title" TEXT, "status" TEXT);',
+		);
+	});
+
+	it("escapes double quotes in table names and omits PRIMARY KEY for non-pk columns", () => {
+		const ddl = pragmaResultsToDdl([
+			{
+				name: 'order"items',
+				columns: [
+					{ name: "item_id", type: "INTEGER", pk: 1 },
+					{ name: "note", type: "TEXT", pk: 0 },
+				],
+			},
+		]);
+		expect(ddl).toBe(
+			'CREATE TABLE IF NOT EXISTS "order""items" ("item_id" INTEGER PRIMARY KEY, "note" TEXT);',
+		);
+	});
+
+	it("uses id (not _rowid) when a table has only non-id columns", () => {
+		const ddl = inferredSchemaToDdl({
+			tables: [
+				{
+					name: "genes",
+					columns: [{ name: "symbol", type: "TEXT" }],
+					indexes: [],
+				},
+			],
+		});
+		expect(ddl).toContain("id INTEGER PRIMARY KEY AUTOINCREMENT");
+		expect(ddl).not.toContain("_rowid");
 	});
 
 	it("defaults missing type to TEXT", () => {

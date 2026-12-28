@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
 	insertData,
@@ -5,6 +6,7 @@ import {
 	trackEntityRelationships,
 } from "./data-inserter";
 import { inferEntityType } from "./entity-discovery";
+import { NormalizationEngine } from "./normalization-engine";
 import type { SqlExec, TableSchema } from "./types";
 
 // Minimal SqlExec stub: returns the cursor shape callers expect, records nothing.
@@ -37,6 +39,42 @@ describe("insertData", () => {
 		const result = insertData("hello", schemas, noopSql());
 		expect(result.errors).toEqual([]);
 		expect(result.totalRows).toBeGreaterThanOrEqual(0);
+	});
+
+	it("inserts auto-increment-only entities via DEFAULT VALUES and populates junction tables on real SQLite", () => {
+		const db = new DatabaseSync(":memory:");
+		const realSql: SqlExec = {
+			exec(query: string, ...bindings: unknown[]) {
+				const stmt = db.prepare(query);
+				if (/^\s*(select|with|pragma)/i.test(query)) {
+					const rows = stmt.all(...(bindings as never[])) as Array<
+						Record<string, unknown>
+					>;
+					return { toArray: () => rows, one: () => rows[0] };
+				}
+				stmt.run(...(bindings as never[]));
+				return { toArray: () => [], one: () => undefined };
+			},
+		};
+		try {
+			// Entity whose only fields are child entity arrays → schema has only auto-inc `id`.
+			const engine = new NormalizationEngine();
+			const data = {
+				containers: [
+					{
+						name: [{ id: 10, name: "childA" }],
+						items: [{ id: 20, name: "childB" }],
+					},
+				],
+			};
+			const res = engine.process(data, realSql);
+			expect(res.success).toBe(true);
+			expect(res.error).toBeUndefined();
+			const parentRows = db.prepare("SELECT id FROM container").all();
+			expect(parentRows).toEqual([{ id: 1 }]);
+		} finally {
+			db.close();
+		}
 	});
 });
 
@@ -188,5 +226,13 @@ describe("trackEntityRelationships", () => {
 			state,
 		);
 		expect(state.relationshipData.size).toBe(0);
+	});
+
+	it("flattens nested boolean true to 1 and false to 0 in mapEntityToSchema", () => {
+		const row = mapTo(
+			{ flags: { verified: true, archived: false } },
+			{ flags_verified: "INTEGER", flags_archived: "INTEGER" },
+		);
+		expect(row).toEqual({ flags_verified: 1, flags_archived: 0 });
 	});
 });

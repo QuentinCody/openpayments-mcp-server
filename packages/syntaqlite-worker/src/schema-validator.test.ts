@@ -106,6 +106,61 @@ describe("SchemaValidator", () => {
 			);
 			expect(result.diagnostics[0].kind).toBe("unknown_table");
 		});
+
+		it("catches misspelled second table in a multi-table JOIN and lowercase FROM/JOIN", () => {
+			const result = validator.validate(
+				"select v.gene from variants v join studys s on s.id = v.id",
+			);
+			expect(result.valid).toBe(false);
+			expect(result.diagnostics).toEqual([
+				expect.objectContaining({
+					kind: "unknown_table",
+					message: "unknown table 'studys'",
+					help: "did you mean 'studies'?",
+				}),
+			]);
+		});
+
+		it("strips multiple string literals and comments without misreporting typos inside them", () => {
+			const result = validator.validate(
+				"SELECT gene, score FROM variants /* varients */ WHERE gene = 'gen' AND clinical_status = 'clincal_status' /* studys */ -- gen\n-- clincal_status",
+			);
+			expect(result.valid).toBe(true);
+		});
+
+		it("does not misreport a valid table name that is close to a column name", () => {
+			const closeValidator = new SchemaValidator({
+				tables: [
+					{
+						name: "genes",
+						columns: [{ name: "gene", type: "TEXT" }],
+						indexes: [],
+					},
+				],
+			});
+			expect(closeValidator.validate("SELECT gene FROM genes").valid).toBe(true);
+		});
+
+		it("picks the closest Levenshtein match when multiple candidates are within threshold", () => {
+			const multiValidator = new SchemaValidator({
+				tables: [
+					{
+						name: "items",
+						columns: [
+							{ name: "alpha_name", type: "TEXT" },
+							{ name: "score", type: "REAL" },
+							{ name: "scope", type: "TEXT" },
+							{ name: "scorn", type: "TEXT" },
+						],
+						indexes: [],
+					},
+				],
+			});
+			const res = multiValidator.validate("SELECT scorx FROM items WHERE scor = 1");
+			expect(res.valid).toBe(false);
+			// "scor" is edit distance 1 from "score" (and 2 from "scope"/"scorn")
+			expect(res.diagnostics.some((d) => d.help === "did you mean 'score'?")).toBe(true);
+		});
 	});
 
 	describe("no false positives", () => {

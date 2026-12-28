@@ -1,5 +1,6 @@
 import { buildCitation, type Completeness, mergeCompleteness } from "@bio-mcp/shared";
 import { shouldStage, stageToDoAndRespond } from "@bio-mcp/shared/staging/utils";
+import { UPSTREAM_WAF_BLOCKED_CODE, WAF_OPERATOR_GUIDANCE } from "./release-http";
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 type Result = { content: Array<{ type: "text"; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean; [key: string]: unknown };
@@ -8,6 +9,39 @@ export const OPENPAYMENTS_SOURCE = { id: "openpay", name: "CMS Open Payments", u
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 // The MCP SDK adds resultType and serverInfo after this callback returns.
 const TRANSPORT_METADATA_RESERVE = 1024;
+
+interface WafBlockDetails {
+  error_code: typeof UPSTREAM_WAF_BLOCKED_CODE;
+  upstream_status: number;
+  source_url: string;
+  operator_guidance: string;
+}
+
+function readWafDetails(value: unknown): WafBlockDetails | undefined {
+  if (!record(value) || value.error_code !== UPSTREAM_WAF_BLOCKED_CODE) return undefined;
+  const upstream_status = typeof value.upstream_status === "number" ? value.upstream_status : 403;
+  const source_url = typeof value.source_url === "string" ? value.source_url : OPENPAYMENTS_SOURCE.url;
+  const operator_guidance = typeof value.operator_guidance === "string" ? value.operator_guidance : WAF_OPERATOR_GUIDANCE;
+  return { error_code: UPSTREAM_WAF_BLOCKED_CODE, upstream_status, source_url, operator_guidance };
+}
+
+function extractWafBlock(structured: Record<string, unknown>): WafBlockDetails | undefined {
+  const direct = readWafDetails(structured);
+  if (direct) return direct;
+  if (record(structured.data)) {
+    const fromData = readWafDetails(structured.data);
+    if (fromData) return fromData;
+    if (structured.data.__api_error === true) {
+      const nested = readWafDetails(structured.data.data);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+function formatWafMessage(waf: WafBlockDetails): string {
+  return `${waf.error_code} (HTTP ${waf.upstream_status}): CMS Open Payments Akamai WAF blocked ${waf.source_url}. ${waf.operator_guidance}`;
+}
 
 async function cite(structured: Record<string, unknown>, toolName: string, query: unknown) {
   const meta = record(structured._meta) ? structured._meta : {};
@@ -25,6 +59,7 @@ export async function openpayResponse(work: () => Promise<Result>, env: OpenpayD
       return requestFailure(error);
     });
     let structured = original.structuredContent ?? { success: original.isError !== true };
+    let content = original.content;
     const meta = record(structured._meta) ? structured._meta : {};
     const existing: Completeness | undefined = record(meta.completeness) && typeof meta.completeness.complete === "boolean"
       ? { ...meta.completeness, complete: meta.completeness.complete } : undefined;
@@ -34,9 +69,31 @@ export async function openpayResponse(work: () => Promise<Result>, env: OpenpayD
     } : undefined);
     if (completeness) structured = { ...structured, _meta: { ...meta, completeness },
       ...(record(structured._staging) ? { _staging: { ...structured._staging, completeness } } : {}) };
+    const waf = extractWafBlock(structured);
+    if (waf) {
+      const wafMessage = formatWafMessage(waf);
+      // Keep structured.data untouched so any existing structured_content:data citation hash stays valid.
+      structured = {
+        ...structured,
+        success: false,
+        error_code: waf.error_code,
+        upstream_status: waf.upstream_status,
+        source_url: waf.source_url,
+        operator_guidance: waf.operator_guidance,
+        error: {
+          code: waf.error_code,
+          message: wafMessage,
+          status: waf.upstream_status,
+          upstream_status: waf.upstream_status,
+          source_url: waf.source_url,
+          operator_guidance: waf.operator_guidance,
+        },
+      };
+      content = [{ type: "text", text: wafMessage }];
+    }
     const apiError = record(structured.data) && structured.data.__api_error === true;
-    const failed = original.isError === true || structured.success === false || apiError || Boolean(structured.program_error) || structured.disposition === "partial";
-    const result = { ...original, structuredContent: await cite(failed ? { ...structured, success: false } : structured, toolName, query), ...(failed ? { isError: true } : {}) };
+    const failed = original.isError === true || structured.success === false || apiError || Boolean(waf) || Boolean(structured.program_error) || structured.disposition === "partial";
+    const result = { ...original, content, structuredContent: await cite(failed ? { ...structured, success: false } : structured, toolName, query), ...(failed ? { isError: true } : {}) };
     if (!shouldStage(bytes(result) + TRANSPORT_METADATA_RESERVE)) return result;
     return await stageResponse(env, result, toolName, extra, query, completeness, failed);
   } catch {
@@ -50,12 +107,37 @@ export async function openpayResponse(work: () => Promise<Result>, env: OpenpayD
 
 function requestFailure(error: unknown) : Result {
   const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+  const errorData = error && typeof error === "object" && "data" in error ? error.data : undefined;
+  const waf = readWafDetails(errorData);
+  if (waf) {
+    const wafMessage = formatWafMessage(waf);
+    return {
+      content: [{ type: "text" as const, text: wafMessage }],
+      isError: true,
+      structuredContent: {
+        success: false,
+        error_code: waf.error_code,
+        upstream_status: waf.upstream_status,
+        source_url: waf.source_url,
+        operator_guidance: waf.operator_guidance,
+        error: {
+          code: waf.error_code,
+          message: wafMessage,
+          status: waf.upstream_status,
+          upstream_status: waf.upstream_status,
+          source_url: waf.source_url,
+          operator_guidance: waf.operator_guidance,
+        },
+        data: errorData,
+      },
+    };
+  }
   const message = status && error instanceof Error ? error.message.slice(0, 500) : "Open Payments response could not be returned.";
   return {
     content: [{ type: "text" as const, text: message }], isError: true,
     structuredContent: {
       success: false, error: { code: status ? "API_ERROR" : "RESPONSE_ERROR", message, status },
-      ...(error && typeof error === "object" && "data" in error ? { data: error.data } : {})
+      ...(errorData !== undefined ? { data: errorData } : {})
     }
   };
 }

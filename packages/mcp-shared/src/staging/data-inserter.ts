@@ -192,7 +192,10 @@ function insertEntityRecord(
 	}
 
 	const rowData = mapEntityToSchema(entity, schema, state, config);
-	if (Object.keys(rowData).length === 0) return null;
+	const autoIncOnly =
+		Object.keys(schema.columns).length === 1 &&
+		isAutoIncrementPk("id", schema);
+	if (Object.keys(rowData).length === 0 && !autoIncOnly) return null;
 
 	const columns = Object.keys(rowData);
 	const placeholders = columns.map(() => "?").join(", ");
@@ -203,6 +206,7 @@ function insertEntityRecord(
 
 	try {
 		if (
+			columns.length > 0 &&
 			record.id !== undefined &&
 			(typeof record.id === "string" || typeof record.id === "number")
 		) {
@@ -213,11 +217,15 @@ function insertEntityRecord(
 				...values,
 			);
 		} else {
-			// Auto-increment ID
-			sql.exec(
-				`INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders})`,
-				...values,
-			);
+			// Auto-increment ID (or parent table with 0 scalar columns)
+			if (columns.length === 0) {
+				sql.exec(`INSERT INTO ${tableName} DEFAULT VALUES`);
+			} else {
+				sql.exec(
+					`INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders})`,
+					...values,
+				);
+			}
 			try {
 				const idRow = sql.exec(`SELECT last_insert_rowid() as lid`).toArray();
 				insertedId = (idRow[0]?.lid as number) ?? null;
@@ -251,8 +259,8 @@ type ColumnResolution = { value: unknown } | "skip-column" | null;
 
 /** Auto-increment integer PKs are assigned by SQLite, never mapped from data. */
 function isAutoIncrementPk(columnName: string, schema: TableSchema): boolean {
-	return (
-		columnName === "id" && schema.columns[columnName].includes("AUTOINCREMENT")
+	return Boolean(
+		columnName === "id" && schema.columns[columnName]?.includes("AUTOINCREMENT"),
 	);
 }
 
@@ -533,10 +541,14 @@ function insertSimpleRow(
 	const values = columns.map((col) => rowData[col]);
 
 	try {
-		sql.exec(
-			`INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders})`,
-			...values,
-		);
+		if (columns.length === 0) {
+			sql.exec(`INSERT INTO ${tableName} DEFAULT VALUES`);
+		} else {
+			sql.exec(
+				`INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders})`,
+				...values,
+			);
+		}
 		state.totalRows++;
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);

@@ -43,3 +43,22 @@ export function decodeResponseText(bytes: Uint8Array, label: string): string {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw Object.assign(new Error(`${label} response is not valid UTF-8`), { status: 502 }); }
 }
+
+/**
+ * RFC 9110 §8.3.1 case-insensitive JSON media-type check.
+ * Handles parameters (`; charset=UTF-8`), structured syntax suffixes (`+json`),
+ * legacy `application/x-json` / `text/x-json`, and comma-joined duplicate headers.
+ */
+export function isJsonMediaType(contentType: string | null | undefined): boolean {
+  if (!contentType) return false;
+  const firstHeader = contentType.split(",", 1)[0] ?? "";
+  const mediaType = (firstHeader.split(";", 1)[0] ?? "").trim().toLowerCase();
+  if (!mediaType) return false;
+  return (
+    mediaType === "application/json" ||
+    mediaType === "text/json" ||
+    mediaType === "application/x-json" ||
+    mediaType === "text/x-json" ||
+    (mediaType.includes("/") && mediaType.endsWith("+json"))
+  );
+}

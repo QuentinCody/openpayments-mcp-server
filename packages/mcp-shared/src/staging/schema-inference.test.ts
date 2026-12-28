@@ -56,6 +56,151 @@ describe("materializeSchema — value coercion & identifiers", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0].symbol).toBe("BRCA1"); // the distinct field survives
 	});
+
+	it("stages nested-only parent rows with 0 scalar columns via DEFAULT VALUES and preserves all child FKs", () => {
+		// Wave 6 Cellosaurus fields="dr" shape: every parent property is an object
+		// array extracted into a child table, leaving 0 inferred scalar columns on
+		// the parent table (only synthetic `_rowid INTEGER PRIMARY KEY AUTOINCREMENT`).
+		const xrefs = Array.from({ length: 500 }, (_, i) => ({
+			database: i % 2 === 0 ? "CLO" : "DepMap",
+			category: "Cell line ontologies",
+			accession: `ACC_${String(i + 1).padStart(4, "0")}`,
+		}));
+		const payload = {
+			Cellosaurus: {
+				"cell-line-list": [{ "xref-list": xrefs }],
+			},
+		};
+		const db = new DatabaseSync(":memory:");
+		try {
+			const sql = {
+				exec(query: string, ...bindings: unknown[]) {
+					const stmt = db.prepare(query);
+					if (/^\s*(select|with|pragma)/i.test(query)) {
+						const rows = stmt.all(...(bindings as never[]));
+						return { toArray: () => rows, one: () => rows[0] };
+					}
+					stmt.run(...(bindings as never[]));
+					return { toArray: () => [], one: () => undefined };
+				},
+			};
+			const arrays = detectArrays(payload.Cellosaurus);
+			const schema = inferSchema(arrays, { tableName: "cell_lines" });
+			expect(schema.tables[0]).toMatchObject({ name: "cell_lines", columns: [] });
+			expect(schema.tables[1].name).toBe("cell_lines_xref-list");
+
+			const rows = new Map<string, unknown[]>([["cell_lines", arrays[0].rows]]);
+			const result = materializeSchema(schema, rows, sql);
+			expect(result.failedRows).toBe(0);
+			expect(result.warnings).toEqual([]);
+			expect(result.totalRows).toBe(501);
+			expect(result.tableRowCounts).toEqual({
+				cell_lines: 1,
+				"cell_lines_xref-list": 500,
+			});
+
+			const parents = sql.exec("SELECT _rowid FROM cell_lines").toArray();
+			expect(parents).toEqual([{ _rowid: 1 }]);
+			const joinedCount = sql
+				.exec(
+					'SELECT COUNT(*) AS n FROM cell_lines p JOIN "cell_lines_xref-list" c ON c.parent_id = p._rowid',
+				)
+				.one();
+			expect(joinedCount).toEqual({ n: 500 });
+
+			// Appending a second batch keeps parent_id aligned with AUTOINCREMENT _rowid.
+			const batch2 = [{ "xref-list": [{ database: "BTO", category: "Anatomy", accession: "BTO_9" }] }];
+			const result2 = materializeSchema(
+				schema,
+				new Map<string, unknown[]>([["cell_lines", batch2]]),
+				sql,
+			);
+			expect(result2.failedRows).toBe(0);
+			const byParent = sql
+				.exec(
+					'SELECT parent_id, COUNT(*) AS n FROM "cell_lines_xref-list" GROUP BY parent_id ORDER BY parent_id',
+				)
+				.toArray();
+			expect(byParent).toEqual([
+				{ parent_id: 1, n: 500 },
+				{ parent_id: 2, n: 1 },
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("stages 3-level nested-only hierarchy (0-scalar parent -> child -> grandchild) and 0-column child schemas cleanly", () => {
+		// Cellosaurus fields="st" shape: parent only has str-list.marker-list -> marker-data-list
+		const { sql, result } = materializeRoundTrip({
+			Cellosaurus: {
+				"cell-line-list": [
+					{
+						"str-list": {
+							"marker-list": [
+								{
+									id: "TH01",
+									"marker-data-list": [
+										{ "marker-alleles": "9.3" },
+										{ "marker-alleles": "6,9.3" },
+									],
+								},
+							],
+						},
+					},
+				],
+			},
+		});
+		expect(result.failedRows).toBe(0);
+		expect(result.warnings).toEqual([]);
+		expect(result.tableRowCounts).toEqual({
+			cell_line_list: 1,
+			"cell_line_list_str-list_marker-list": 1,
+			"cell_line_list_str-list_marker-list_marker-data-list": 2,
+		});
+		const alleles = sql
+			.exec(
+				'SELECT g."marker-alleles" FROM cell_line_list p JOIN "cell_line_list_str-list_marker-list" c ON c.parent_id = p._rowid JOIN "cell_line_list_str-list_marker-list_marker-data-list" g ON g.parent_id = c._rowid ORDER BY g._rowid',
+			)
+			.toArray();
+		expect(alleles).toEqual([
+			{ "marker-alleles": "9.3" },
+			{ "marker-alleles": "6,9.3" },
+		]);
+
+		// Defensive: hand-crafted schema where a child table also has 0 columns.
+		const db = new DatabaseSync(":memory:");
+		try {
+			const exec = (query: string, ...bindings: unknown[]) => {
+				const stmt = db.prepare(query);
+				if (/^\s*(select|with|pragma)/i.test(query)) {
+					const rows = stmt.all(...(bindings as never[]));
+					return { toArray: () => rows, one: () => rows[0] };
+				}
+				stmt.run(...(bindings as never[]));
+				return { toArray: () => [], one: () => undefined };
+			};
+			const customRes = materializeSchema(
+				{
+					tables: [
+						{ name: "p", columns: [], indexes: [] },
+						{
+							name: "p_kids",
+							columns: [],
+							indexes: [],
+							childOf: { parentTable: "p", fkColumn: "parent_id", sourceColumn: "kids" },
+						},
+					],
+				},
+				new Map([["p", [{ kids: [{}] }]]]),
+				{ exec },
+			);
+			expect(customRes.failedRows).toBe(0);
+			expect(customRes.tableRowCounts).toEqual({ p: 1, p_kids: 1 });
+		} finally {
+			db.close();
+		}
+	});
 });
 
 describe("inferSchema", () => {

@@ -408,3 +408,45 @@ describe("countTotal", () => {
 		});
 	});
 });
+
+describe("pullBoundedRows row-count and cumulative byte-budget enforcement", () => {
+	it("enforces exact maxRows boundary losslessly (passes at maxRows, rejects at maxRows + 1)", () => {
+		const exact = pullBoundedRows([{ id: 1 }, { id: 2 }][Symbol.iterator](), {
+			maxRows: 2,
+			maxBytes: 100_000,
+			maxScan: 100,
+		});
+		expect(exact.cost_error).toBeUndefined();
+		expect(exact.rows).toEqual([{ id: 1 }, { id: 2 }]);
+
+		const over = pullBoundedRows(
+			[{ id: 1 }, { id: 2 }, { id: 3 }][Symbol.iterator](),
+			{ maxRows: 2, maxBytes: 100_000, maxScan: 100 },
+		);
+		expect(over.rows).toEqual([]);
+		expect(over.cost_error).toMatch(/2-row/);
+	});
+
+	it("accumulates byte sizes across multiple rows and rejects exactly above maxBytes", () => {
+		// Array framing `[]` = 2 bytes. Each row `{"v":"0123456789"}` = 18 bytes.
+		// 2 rows = 2 + 18 + (18 + 1 comma) = 39 bytes (fits in maxBytes=39).
+		// 3 rows = 39 + (18 + 1 comma) = 58 bytes (exceeds maxBytes=39).
+		const twoRows = [{ v: "0123456789" }, { v: "0123456789" }];
+		const exact = pullBoundedRows(twoRows[Symbol.iterator](), {
+			maxRows: 10,
+			maxBytes: 39,
+			maxScan: 100,
+		});
+		expect(exact.cost_error).toBeUndefined();
+		expect(exact.rows).toHaveLength(2);
+
+		const threeRows = [...twoRows, { v: "0123456789" }];
+		const over = pullBoundedRows(threeRows[Symbol.iterator](), {
+			maxRows: 10,
+			maxBytes: 39,
+			maxScan: 100,
+		});
+		expect(over.rows).toEqual([]);
+		expect(over.cost_error).toMatch(/39-byte/);
+	});
+});

@@ -14,6 +14,7 @@
 
 import { z } from "zod";
 import type { ToolEntry } from "../registry/types";
+import { blankQuotedLiterals, endOfQuoted } from "../staging/sql-lex";
 import { executeSql } from "./sql-helpers";
 
 // ---------------------------------------------------------------------------
@@ -54,21 +55,48 @@ export const REDACTED_COLUMNS = new Set([
 const BLOCKED_KEYWORDS = [
 	/\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT)\b/i,
 	/\b(CREATE|DROP|ALTER|RENAME)\b/i,
-	/\b(ATTACH|DETACH)\b/i,
+	/\b(ATTACH|DETACH|LOAD_EXTENSION)\b/i,
 	/\b(PRAGMA)\b/i,
 	/\b(VACUUM|REINDEX)\b/i,
 	/\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i,
 ];
 
 /**
- * Strip all SQL comments (single-line `--` and block comments).
- * Applied before keyword checks to prevent bypass via comment injection.
+ * Strip all SQL comments (single-line `--` and block comments) outside quoted
+ * literals/identifiers. Applied before keyword checks to prevent bypass via
+ * comment injection.
  */
 export function stripComments(sql: string): string {
-	return sql
-		.replace(/--[^\n]*/g, "")
-		.replace(/\/\*[\s\S]*?\*\//g, "")
-		.trim();
+	let out = "";
+	let i = 0;
+	while (i < sql.length) {
+		const ch = sql[i];
+		if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+			const end = endOfQuoted(sql, i);
+			out += sql.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "-" && sql[i + 1] === "-") {
+			while (i < sql.length && sql[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && sql[i + 1] === "*") {
+			const closeIdx = sql.indexOf("*/", i + 2);
+			const end = closeIdx === -1 ? sql.length : closeIdx + 2;
+			const prev = out.length > 0 ? out[out.length - 1] : " ";
+			const next = end < sql.length ? sql[end] : " ";
+			// Preserve token boundary if the comment separated two adjacent non-whitespace chars
+			if (/\S/.test(prev) && /\S/.test(next)) {
+				out += " ";
+			}
+			i = end;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out.trim();
 }
 
 /**
@@ -86,18 +114,20 @@ export function isStrictReadOnly(sql: string): {
 		return { valid: false, error: "Empty query" };
 	}
 
+	const code = blankQuotedLiterals(stripped);
+
 	// Reject multi-statement queries
-	if (stripped.includes(";")) {
+	if (code.includes(";")) {
 		return { valid: false, error: "Multi-statement queries are not allowed" };
 	}
 
 	// Must start with SELECT or WITH (for CTEs)
-	if (!/^(SELECT|WITH)\b/i.test(stripped)) {
+	if (!/^(SELECT|WITH)\b/i.test(code)) {
 		return { valid: false, error: "Query must start with SELECT or WITH" };
 	}
 
 	for (const pattern of BLOCKED_KEYWORDS) {
-		if (pattern.test(stripped)) {
+		if (pattern.test(code)) {
 			return { valid: false, error: "Query contains blocked keyword" };
 		}
 	}
@@ -105,33 +135,184 @@ export function isStrictReadOnly(sql: string): {
 	return { valid: true };
 }
 
+const FROM_CLAUSE_STOP_KEYWORDS = new Set([
+	"WHERE",
+	"JOIN",
+	"INNER",
+	"LEFT",
+	"RIGHT",
+	"FULL",
+	"CROSS",
+	"NATURAL",
+	"ON",
+	"USING",
+	"GROUP",
+	"HAVING",
+	"ORDER",
+	"LIMIT",
+	"OFFSET",
+	"UNION",
+	"INTERSECT",
+	"EXCEPT",
+	"WINDOW",
+	"VALUES",
+	"SET",
+	"SELECT",
+	"FROM",
+]);
+
+function blankSingleQuotedStrings(sql: string): string {
+	let out = "";
+	let i = 0;
+	while (i < sql.length) {
+		if (sql[i] === "'") {
+			const end = endOfQuoted(sql, i);
+			out += " ".repeat(end - i);
+			i = end;
+			continue;
+		}
+		if (sql[i] === '"' || sql[i] === "`" || sql[i] === "[") {
+			const end = endOfQuoted(sql, i);
+			out += sql.slice(i, end);
+			i = end;
+			continue;
+		}
+		out += sql[i];
+		i++;
+	}
+	return out;
+}
+
+function skipWs(s: string, pos: number): number {
+	let i = pos;
+	while (i < s.length && /\s/.test(s[i])) i++;
+	return i;
+}
+
+function skipBalancedParens(s: string, pos: number): number {
+	if (s[pos] !== "(") return pos;
+	let depth = 0;
+	let i = pos;
+	while (i < s.length) {
+		const ch = s[i];
+		if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+			i = endOfQuoted(s, i);
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth === 0) return i + 1;
+		}
+		i++;
+	}
+	return i;
+}
+
+function readSqlIdentifier(
+	s: string,
+	pos: number,
+): { name: string; next: number } | null {
+	const i = skipWs(s, pos);
+	if (i >= s.length) return null;
+	const ch = s[i];
+	if (ch === '"' || ch === "`") {
+		const end = endOfQuoted(s, i);
+		const inner =
+			end > i + 1 && s[end - 1] === ch
+				? s.slice(i + 1, end - 1).replaceAll(ch + ch, ch)
+				: s.slice(i + 1, end);
+		return { name: inner.toLowerCase(), next: end };
+	}
+	if (ch === "[") {
+		const end = endOfQuoted(s, i);
+		const inner =
+			end > i + 1 && s[end - 1] === "]"
+				? s.slice(i + 1, end - 1)
+				: s.slice(i + 1, end);
+		return { name: inner.toLowerCase(), next: end };
+	}
+	const m = /^[A-Za-z_]\w*/.exec(s.slice(i));
+	if (!m) return null;
+	return { name: m[0].toLowerCase(), next: i + m[0].length };
+}
+
+function readTableReference(
+	s: string,
+	pos: number,
+	tables: Set<string>,
+): number {
+	const first = readSqlIdentifier(s, pos);
+	if (!first) return pos;
+	tables.add(first.name);
+	let i = skipWs(s, first.next);
+	if (s[i] === ".") {
+		const second = readSqlIdentifier(s, i + 1);
+		if (second) {
+			tables.add(second.name);
+			i = second.next;
+		}
+	}
+	return i;
+}
+
 /**
  * Extract all table names referenced in a SQL query.
- * Matches tables after FROM and JOIN keywords — since every table reference
- * in a SELECT (including subqueries, CTEs, EXISTS) must use FROM or JOIN,
- * this catches all cases.
- *
- * Handles schema-qualified names (e.g. main.sqlite_master, main."sqlite_master")
- * by extracting both the schema and table portions. This prevents bypass of the
- * deny list via schema qualification.
+ * Matches tables after FROM (including comma-separated table lists) and JOIN
+ * keywords across all SQLite identifier quoting styles (`"..."`, `[...]`,
+ * `` `...` ``, and bare identifiers), including schema-qualified names.
  */
 export function extractTableNames(sql: string): Set<string> {
-	const stripped = stripComments(sql);
+	const stripped = blankSingleQuotedStrings(stripComments(sql));
 	const tables = new Set<string>();
-	// Match FROM/JOIN followed by an optional schema-qualified identifier.
-	// Groups: 1=quoted first ident, 2=unquoted first ident,
-	//         3=quoted second ident (after dot), 4=unquoted second ident (after dot)
-	const pattern =
-		/\b(?:FROM|JOIN)\s+(?:"([^"]+)"|(\w+))(?:\.(?:"([^"]+)"|(\w+)))?/gi;
-	for (const match of stripped.matchAll(pattern)) {
-		const first = (match[1] || match[2]).toLowerCase();
-		const second = (match[3] || match[4] || "").toLowerCase();
-		if (second) {
-			// Schema-qualified: add both schema and table name
-			tables.add(first);
-			tables.add(second);
-		} else {
-			tables.add(first);
+
+	for (const match of stripped.matchAll(/\b(FROM|JOIN)\b/gi)) {
+		const kw = match[1].toUpperCase();
+		let i = (match.index ?? 0) + match[0].length;
+		if (kw === "JOIN") {
+			i = skipWs(stripped, i);
+			if (stripped[i] !== "(") {
+				readTableReference(stripped, i, tables);
+			}
+			continue;
+		}
+
+		// Parse FROM clause, including comma-separated tables (e.g. FROM a, [sqlite_master])
+		while (i < stripped.length) {
+			i = skipWs(stripped, i);
+			if (i >= stripped.length || stripped[i] === ")") break;
+
+			if (stripped[i] === "(") {
+				i = skipBalancedParens(stripped, i);
+			} else {
+				const next = readTableReference(stripped, i, tables);
+				if (next === i) break;
+				i = skipWs(stripped, next);
+				if (stripped[i] === "(") {
+					// Table-valued function arguments
+					i = skipBalancedParens(stripped, i);
+				}
+			}
+
+			// Optional alias (`AS alias` or bare `alias`) before comma or next clause
+			i = skipWs(stripped, i);
+			const asMatch = /^AS\b/i.exec(stripped.slice(i));
+			if (asMatch) {
+				const alias = readSqlIdentifier(stripped, i + asMatch[0].length);
+				if (alias) i = alias.next;
+			} else if (i < stripped.length && stripped[i] !== "," && stripped[i] !== ")") {
+				const peek = readSqlIdentifier(stripped, i);
+				if (peek && !FROM_CLAUSE_STOP_KEYWORDS.has(peek.name.toUpperCase())) {
+					i = peek.next;
+				}
+			}
+
+			i = skipWs(stripped, i);
+			if (stripped[i] === ",") {
+				i++;
+				continue;
+			}
+			break;
 		}
 	}
 	return tables;
@@ -153,15 +334,18 @@ export function validateTableAccess(
 }
 
 /**
- * Replace sensitive column values with "[REDACTED]".
+ * Replace sensitive column values with "[REDACTED]" (case-insensitive).
  */
 export function redactRow(
 	row: Record<string, unknown>,
 	redactedColumns: Set<string> = REDACTED_COLUMNS,
 ): Record<string, unknown> {
+	const redactedLower = new Set(
+		Array.from(redactedColumns, (c) => c.toLowerCase()),
+	);
 	const result: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(row)) {
-		result[key] = redactedColumns.has(key) ? "[REDACTED]" : value;
+		result[key] = redactedLower.has(key.toLowerCase()) ? "[REDACTED]" : value;
 	}
 	return result;
 }

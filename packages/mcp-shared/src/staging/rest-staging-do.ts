@@ -500,13 +500,12 @@ export class RestStagingDO extends DurableObject {
 		if (arrays.length > 0 && (replace || arrays.some((a) => a.rows.length > 0))) {
 			try {
 				const { schema, rowsMap } = prepareMaterialization(arrays, hints, replace);
-				// Persist inferred schema for enriched handleSchema() output
-				if (!replace) this.persistInferredSchema(schema);
 				const result = this.ctx.storage.transactionSync(() => {
 					if (replace) for (const table of schema.tables) this.sql.exec(`DROP TABLE IF EXISTS "${table.name.replace(/"/g, '""')}"`);
 					const saved = materializeSchema(schema, rowsMap, this.sql);
 					if (replace && saved.failedRows) throw new Error("Derived-table replacement rejected incomplete materialization");
-					if (replace) this.persistInferredSchema(schema);
+					// Persist inferred schema atomically inside the transaction after materialization succeeds
+					this.persistInferredSchema(schema);
 					return saved;
 				});
 

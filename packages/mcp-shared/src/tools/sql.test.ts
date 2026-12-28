@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ToolContext } from "../registry/types";
 import { sqlTools } from "./sql";
+import { isBlocked, isReadOnly } from "./sql-helpers";
 import { MAX_SCRATCH_DO_BYTES } from "./sql-write-guard";
 
 /** A DO already at the byte ceiling (hardening doc 02 §3). */
@@ -178,5 +179,32 @@ describe("sql_exec_batch", () => {
 			ctx,
 		)) as { succeeded: number; failed: number };
 		expect(result).toMatchObject({ succeeded: 2, failed: 0 });
+	});
+});
+
+describe("sql-helpers comment/blocklist/PRAGMA hardening", () => {
+	it("blocks ATTACH/DETACH/LOAD_EXTENSION and multi-statement queries even after a leading -- line comment", () => {
+		expect(isBlocked("-- bypass\nATTACH DATABASE ':memory:' AS pwn; DROP TABLE users")).toBe(true);
+		expect(isBlocked("-- bypass\nSELECT 1; DELETE FROM users")).toBe(true);
+		expect(isBlocked("SELECT (load_extension('evil'))")).toBe(true);
+	});
+
+	it("rejects mutating PRAGMA statements in isReadOnly while preserving safe read-only PRAGMAs", () => {
+		expect(isReadOnly("PRAGMA writable_schema = ON")).toBe(false);
+		expect(isReadOnly("PRAGMA user_version = 42")).toBe(false);
+		expect(isReadOnly("PRAGMA writable_schema(1)")).toBe(false);
+		expect(isReadOnly("PRAGMA table_info(users)")).toBe(true);
+		expect(isReadOnly("PRAGMA page_count")).toBe(true);
+	});
+
+	it("rejects multi-statement SELECT, load_extension, empty/comment-only SQL, and preserves comments inside string literals", () => {
+		expect(isReadOnly("SELECT 1; SELECT 2")).toBe(false);
+		expect(isReadOnly("SELECT load_extension('evil')")).toBe(false);
+		expect(isReadOnly("")).toBe(false);
+		expect(isReadOnly("   -- only a comment\n/* unclosed block comment")).toBe(false);
+		expect(isReadOnly("SELECT '-- not a comment' FROM users")).toBe(true);
+		expect(isReadOnly('SELECT "col--name" FROM users')).toBe(true);
+		expect(isBlocked("SELECT 'a;b' FROM users")).toBe(false);
+		expect(isBlocked("/* leading */ ATTACH DATABASE ':memory:' AS x")).toBe(true);
 	});
 });

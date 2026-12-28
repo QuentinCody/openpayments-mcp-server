@@ -378,9 +378,11 @@ function inferChildTableSchema(
 	const grandchildTables: InferredTable[] = [];
 
 	for (const [rawColName, colValues] of columnValues) {
-		// Rename source columns that collide with the synthetic parent_id FK
+		// Rename source columns that collide (case-insensitively) with the synthetic parent_id FK
 		const colName =
-			rawColName === "parent_id" ? "source_parent_id" : rawColName;
+			rawColName.toLowerCase() === "parent_id"
+				? "source_parent_id"
+				: rawColName;
 
 		const classification = classifyColumn(colValues);
 
@@ -484,12 +486,25 @@ export function inferSchema(
 			classificationCache,
 			hints,
 		);
-		const compositeIndexes = selectCompositeIndexes(columns, hints);
+		const cappedColumns = capTableColumns(columns, indexes);
+		const presentColNamesCI = new Set(
+			dedupeColumnsByNameCI(cappedColumns).map((c) => c.name.toLowerCase()),
+		);
+		const seenIndexesCI = new Set<string>();
+		const validIndexes: string[] = [];
+		for (const idx of indexes) {
+			const lower = idx.toLowerCase();
+			if (presentColNamesCI.has(lower) && !seenIndexesCI.has(lower)) {
+				seenIndexesCI.add(lower);
+				validIndexes.push(idx);
+			}
+		}
+		const compositeIndexes = selectCompositeIndexes(cappedColumns, hints);
 
 		tables.push({
 			name: tableName,
-			columns: capTableColumns(columns, indexes),
-			indexes,
+			columns: cappedColumns,
+			indexes: validIndexes,
 			...(compositeIndexes.length > 0 ? { compositeIndexes } : {}),
 		});
 		// Append child tables after parent
@@ -629,9 +644,9 @@ function selectCompositeIndexes(
 	hints?: SchemaHints,
 ): string[][] {
 	if (!hints?.compositeIndexes) return [];
-	const colNameSet = new Set(columns.map((c) => c.name));
+	const colNameSetCI = new Set(columns.map((c) => c.name.toLowerCase()));
 	return hints.compositeIndexes.filter((composite) =>
-		composite.every((col) => colNameSet.has(col)),
+		composite.every((col) => colNameSetCI.has(col.toLowerCase())),
 	);
 }
 
@@ -722,9 +737,13 @@ function createTableAndIndexes(
 ): void {
 	// Dedupe case-insensitively: SQLite treats `id` and `ID` as ONE column, so
 	// emitting both threw "duplicate column name" and lost the whole table (rs).
-	const colDefs = dedupeColumnsByNameCI(table.columns)
+	const dedupedColumns = dedupeColumnsByNameCI(table.columns);
+	const colDefs = dedupedColumns
 		.map((c) => `${quoteIdent(c.name)} ${c.type}`)
 		.join(", ");
+	const presentColNamesCI = new Set(
+		dedupedColumns.map((c) => c.name.toLowerCase()),
+	);
 	const tbl = quoteIdent(table.name);
 	// Always name the synthetic autoincrement PK `_rowid` so a child table's
 	// `parent_id` FK uniformly joins to `p._rowid` across the whole fleet (#6).
@@ -735,7 +754,11 @@ function createTableAndIndexes(
 	const createSql = `CREATE TABLE IF NOT EXISTS ${tbl} (_rowid INTEGER PRIMARY KEY AUTOINCREMENT${colDefs ? `, ${colDefs}` : ""})`;
 	sql.exec(createSql);
 
+	const createdIndexesCI = new Set<string>();
 	for (const idx of table.indexes) {
+		const lower = idx.toLowerCase();
+		if (!presentColNamesCI.has(lower) || createdIndexesCI.has(lower)) continue;
+		createdIndexesCI.add(lower);
 		sql.exec(
 			`CREATE INDEX IF NOT EXISTS ${quoteIdent(`idx_${table.name}_${idx}`)} ON ${tbl}(${quoteIdent(idx)})`,
 		);
@@ -744,6 +767,9 @@ function createTableAndIndexes(
 	// Composite indexes
 	if (table.compositeIndexes) {
 		for (const composite of table.compositeIndexes) {
+			if (!composite.every((c) => presentColNamesCI.has(c.toLowerCase()))) {
+				continue;
+			}
 			const idxName = `idx_${table.name}_${composite.join("_")}`;
 			const colList = composite.map((c) => quoteIdent(c)).join(", ");
 			sql.exec(
@@ -793,14 +819,48 @@ export function materializeSchema(
 		children.push(ct);
 	}
 
+	function queryExistingMaxRowId(tableName: string): number {
+		let maxId = 0;
+		try {
+			const cursor = sql.exec(
+				`SELECT COALESCE(MAX(_rowid), 0) AS max_id FROM ${quoteIdent(tableName)}`,
+			) as
+				| {
+						one?: () => Record<string, unknown> | undefined;
+						toArray?: () => Record<string, unknown>[];
+				  }
+				| undefined;
+			const row = cursor?.one?.() ?? cursor?.toArray?.()?.[0];
+			const parsed = Number(row?.max_id ?? 0);
+			if (Number.isFinite(parsed) && parsed > maxId) maxId = parsed;
+		} catch {
+			// Minimal SQLite mocks may not implement SELECT responses
+		}
+		try {
+			const seqCursor = sql.exec(
+				`SELECT seq FROM sqlite_sequence WHERE name = ?`,
+				tableName,
+			) as
+				| {
+						one?: () => Record<string, unknown> | undefined;
+						toArray?: () => Record<string, unknown>[];
+				  }
+				| undefined;
+			const seqRow = seqCursor?.one?.() ?? seqCursor?.toArray?.()?.[0];
+			const seq = Number(seqRow?.seq ?? 0);
+			if (Number.isFinite(seq) && seq > maxId) maxId = seq;
+		} catch {
+			// sqlite_sequence may not exist yet on fresh DBs or minimal mocks
+		}
+		return maxId;
+	}
+
 	/**
 	 * Create a table, insert rows, track IDs, then recurse into child tables.
 	 *
-	 * ID tracking correctness: we use a manual counter (nextId) that increments
-	 * only on successful INSERT. This stays in sync with SQLite AUTOINCREMENT because:
-	 * - Each DO instance is created fresh (no pre-existing rows)
-	 * - Failed INSERTs don't advance SQLite's auto-increment counter
-	 * - We never delete rows during materialization
+	 * ID tracking correctness: starts from MAX(_rowid)/sqlite_sequence when
+	 * child tables exist so appending a second batch into an already-populated
+	 * table keeps parent_id FKs aligned with SQLite's AUTOINCREMENT _rowid.
 	 */
 	function materializeTable(
 		table: InferredTable,
@@ -813,8 +873,15 @@ export function materializeSchema(
 		const myChildTables = childTablesByParent.get(table.name) ?? [];
 
 		const colNames = dedupeColumnsByNameCI(table.columns).map((c) => c.name);
-		const placeholders = colNames.map(() => "?").join(", ");
-		const insertSql = `INSERT INTO ${quoteIdent(table.name)} (${colNames.map((n) => quoteIdent(n)).join(", ")}) VALUES (${placeholders})`;
+		// A parent table whose properties were all extracted into child tables (e.g.
+		// Cellosaurus `fields=dr` with only `xref-list`) has 0 inferred columns —
+		// only the synthetic `_rowid INTEGER PRIMARY KEY AUTOINCREMENT`. SQLite
+		// rejects `INSERT INTO t () VALUES ()` with `near ")": syntax error`, which
+		// dropped 100% of parent AND child rows. Emit `DEFAULT VALUES` instead.
+		const insertSql =
+			colNames.length > 0
+				? `INSERT INTO ${quoteIdent(table.name)} (${colNames.map((n) => quoteIdent(n)).join(", ")}) VALUES (${colNames.map(() => "?").join(", ")})`
+				: `INSERT INTO ${quoteIdent(table.name)} DEFAULT VALUES`;
 
 		// Track IDs for FK resolution and capture child array data
 		const idMap = new Map<number, number>();
@@ -825,7 +892,8 @@ export function materializeSchema(
 		for (const ct of myChildTables) {
 			capturedChildData.set(ct.name, []);
 		}
-		let nextId = 1;
+		let nextId =
+			myChildTables.length > 0 ? queryExistingMaxRowId(table.name) + 1 : 1;
 
 		for (let i = 0; i < tableRows.length; i++) {
 			const row = tableRows[i];
@@ -907,9 +975,13 @@ export function materializeSchema(
 		// Grandchild tables of this child table
 		const myGrandchildTables = childTablesByParent.get(childTable.name) ?? [];
 
-		const childColNames = childTable.columns.map((c) => c.name);
-		const childPlaceholders = childColNames.map(() => "?").join(", ");
-		const childInsertSql = `INSERT INTO ${quoteIdent(childTable.name)} (${childColNames.map((n) => quoteIdent(n)).join(", ")}) VALUES (${childPlaceholders})`;
+		const childColNames = dedupeColumnsByNameCI(childTable.columns).map(
+			(c) => c.name,
+		);
+		const childInsertSql =
+			childColNames.length > 0
+				? `INSERT INTO ${quoteIdent(childTable.name)} (${childColNames.map((n) => quoteIdent(n)).join(", ")}) VALUES (${childColNames.map(() => "?").join(", ")})`
+				: `INSERT INTO ${quoteIdent(childTable.name)} DEFAULT VALUES`;
 
 		// Track child IDs for grandchild FK resolution
 		const childIdMap = new Map<number, number>();
@@ -920,7 +992,10 @@ export function materializeSchema(
 		for (const gct of myGrandchildTables) {
 			capturedGrandchildData.set(gct.name, []);
 		}
-		let nextChildId = 1;
+		let nextChildId =
+			myGrandchildTables.length > 0
+				? queryExistingMaxRowId(childTable.name) + 1
+				: 1;
 		let childRowIndex = 0;
 
 		for (const { parentIndex, items } of captured) {
@@ -948,9 +1023,16 @@ export function materializeSchema(
 
 				const childValues = childColNames.map((col) => {
 					if (col === "parent_id") return parentId;
-					// Reverse the source_parent_id rename from schema inference
-					const lookupKey = col === "source_parent_id" ? "parent_id" : col;
-					const v = (childFlat as Record<string, unknown>)[lookupKey];
+					const flatRec = childFlat as Record<string, unknown>;
+					// Reverse the source_parent_id rename from schema inference (case-insensitive)
+					if (col === "source_parent_id") {
+						if ("parent_id" in flatRec) return sqlValue(flatRec.parent_id);
+						const ciKey = Object.keys(flatRec).find(
+							(k) => k.toLowerCase() === "parent_id",
+						);
+						return sqlValue(ciKey !== undefined ? flatRec[ciKey] : undefined);
+					}
+					const v = flatRec[col];
 					return sqlValue(v);
 				});
 

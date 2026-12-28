@@ -18,8 +18,13 @@ async function fetchParsed(
     params?: Record<string, unknown>,
     opts?: { timeout?: number; retries?: number },
 ): Promise<{ status: number; data: unknown }> {
-    const { status, data } = await releaseRead(path, params ?? {}, Date.now() + (opts?.timeout ?? 45000),
-        path === "/metastore/schemas/dataset/items" ? 16 * 1024 * 1024 : undefined);
+    const { status, data } = await releaseRead(
+        path,
+        params ?? {},
+        Date.now() + (opts?.timeout ?? 45000),
+        path === "/metastore/schemas/dataset/items" ? 16 * 1024 * 1024 : undefined,
+        opts?.retries,
+    );
     return { status, data };
 }
 

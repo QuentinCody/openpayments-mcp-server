@@ -12,7 +12,9 @@ import {
 
 describe("DUO_TERMS", () => {
 	it("keys every term by a well-formed CURIE", () => {
-		for (const code of Object.keys(DUO_TERMS)) {
+		const codes = Object.keys(DUO_TERMS);
+		expect(codes.length).toBeGreaterThan(0);
+		for (const code of codes) {
 			expect(isDuoCurie(code)).toBe(true);
 		}
 	});
@@ -32,8 +34,11 @@ describe("DUO_TERMS", () => {
 	});
 
 	it("gives every non-root term a shorthand", () => {
-		for (const [code, term] of Object.entries(DUO_TERMS)) {
-			if (term.kind === "root") continue;
+		const nonRoot = Object.entries(DUO_TERMS).filter(
+			([, term]) => term.kind !== "root",
+		);
+		expect(nonRoot.length).toBeGreaterThan(0);
+		for (const [code, term] of nonRoot) {
 			expect(term.shorthand, `${code} should have a shorthand`).toBeTruthy();
 		}
 	});

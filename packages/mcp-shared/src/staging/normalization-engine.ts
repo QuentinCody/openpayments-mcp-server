@@ -83,7 +83,9 @@ function createTable(
 		.map(([name, type]) => `${name} ${type}`)
 		.join(", ");
 
-	sql.exec(`CREATE TABLE IF NOT EXISTS ${tableName} (${colDefs})`);
+	sql.exec(
+		`CREATE TABLE IF NOT EXISTS ${tableName} (${colDefs || "id INTEGER PRIMARY KEY AUTOINCREMENT"})`,
+	);
 
 	// Create indexes on FK columns
 	for (const colName of Object.keys(schema.columns)) {

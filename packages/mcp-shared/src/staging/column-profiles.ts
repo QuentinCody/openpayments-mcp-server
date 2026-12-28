@@ -3,6 +3,7 @@
 // SQL against just-materialized SQLite tables to give get_schema cardinality,
 // range, sample, and top-value context per column.
 import type { InferredColumn, InferredSchema } from "./schema-inference";
+import { quoteIdent } from "./sql-emit";
 
 export interface ColumnProfile {
 	/** Number of NULL values */
@@ -79,8 +80,9 @@ export function computeColumnProfiles(
 	const profiles: TableProfile[] = [];
 
 	for (const table of schema.tables) {
+		const tblRef = quoteIdent(table.name);
 		const rowCountResult = sql
-			.exec(`SELECT COUNT(*) as c FROM "${table.name}"`)
+			.exec(`SELECT COUNT(*) as c FROM ${tblRef}`)
 			.one();
 		const rowCount = Number((rowCountResult as { c: number })?.c ?? 0);
 		if (rowCount === 0) {
@@ -133,18 +135,19 @@ function profileColumn(
 	rowCount: number,
 	sql: ProfileSql,
 ): ColumnProfile {
-	const colRef = `"${col.name}"`;
+	const tblRef = quoteIdent(tableName);
+	const colRef = quoteIdent(col.name);
 
 	// Null count
 	const nullResult = sql
-		.exec(`SELECT COUNT(*) as c FROM "${tableName}" WHERE ${colRef} IS NULL`)
+		.exec(`SELECT COUNT(*) as c FROM ${tblRef} WHERE ${colRef} IS NULL`)
 		.one();
 	const nullCount = Number((nullResult as { c: number })?.c ?? 0);
 
 	// Distinct count (capped at PROFILE_DISTINCT_CAP to avoid scanning huge cardinalities)
 	const distinctResult = sql
 		.exec(
-			`SELECT COUNT(*) as c FROM (SELECT DISTINCT ${colRef} FROM "${tableName}" WHERE ${colRef} IS NOT NULL LIMIT ${PROFILE_DISTINCT_CAP})`,
+			`SELECT COUNT(*) as c FROM (SELECT DISTINCT ${colRef} FROM ${tblRef} WHERE ${colRef} IS NOT NULL LIMIT ${PROFILE_DISTINCT_CAP})`,
 		)
 		.one();
 	const rawDistinct = Number((distinctResult as { c: number })?.c ?? 0);
@@ -155,7 +158,7 @@ function profileColumn(
 	try {
 		const peek = sql
 			.exec(
-				`SELECT ${colRef} as v FROM "${tableName}" WHERE ${colRef} IS NOT NULL LIMIT 1`,
+				`SELECT ${colRef} as v FROM ${tblRef} WHERE ${colRef} IS NOT NULL LIMIT 1`,
 			)
 			.one();
 		peekValue = peek?.v;
@@ -181,7 +184,7 @@ function profileColumn(
 		try {
 			const minMaxResult = sql
 				.exec(
-					`SELECT MIN(${colRef}) as min_val, MAX(${colRef}) as max_val FROM "${tableName}" WHERE ${colRef} IS NOT NULL`,
+					`SELECT MIN(${colRef}) as min_val, MAX(${colRef}) as max_val FROM ${tblRef} WHERE ${colRef} IS NOT NULL`,
 				)
 				.one();
 			if (minMaxResult) {
@@ -202,7 +205,7 @@ function profileColumn(
 		try {
 			const sampleRows = sql
 				.exec(
-					`SELECT DISTINCT ${colRef} as v FROM "${tableName}" WHERE ${colRef} IS NOT NULL LIMIT ${PROFILE_SAMPLE_COUNT}`,
+					`SELECT DISTINCT ${colRef} as v FROM ${tblRef} WHERE ${colRef} IS NOT NULL LIMIT ${PROFILE_SAMPLE_COUNT}`,
 				)
 				.toArray();
 			if (sampleRows.length > 0) {
@@ -222,7 +225,7 @@ function profileColumn(
 		try {
 			const topRows = sql
 				.exec(
-					`SELECT ${colRef} as v, COUNT(*) as c FROM "${tableName}" WHERE ${colRef} IS NOT NULL GROUP BY ${colRef} ORDER BY c DESC LIMIT ${PROFILE_TOP_VALUES_COUNT}`,
+					`SELECT ${colRef} as v, COUNT(*) as c FROM ${tblRef} WHERE ${colRef} IS NOT NULL GROUP BY ${colRef} ORDER BY c DESC LIMIT ${PROFILE_TOP_VALUES_COUNT}`,
 				)
 				.toArray();
 			if (topRows.length > 0) {

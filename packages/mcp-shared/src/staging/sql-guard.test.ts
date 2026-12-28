@@ -487,4 +487,10 @@ describe("assertRecursiveHasLimit (doc 03 §4 / doc 02 §3 — one definition)",
 		).not.toThrow();
 		expect(() => assertRecursiveHasLimit("SELECT * FROM t")).not.toThrow();
 	});
+
+	it("blocks load_extension() function calls in assertReadOnlySql", () => {
+		expect(() =>
+			assertReadOnlySql("SELECT load_extension('/tmp/evil.so')"),
+		).toThrow(/LOAD_EXTENSION/i);
+	});
 });
